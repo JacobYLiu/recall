@@ -44,6 +44,10 @@ class CodeIndex:
     def index_file(self, path: Path, repo_root: Path) -> int:
         rel = str(path.relative_to(repo_root))
         chunks = chunk_text(path.read_text(encoding="utf-8", errors="ignore"))
+        # Drop the file's previous chunks first: re-indexing a file that
+        # shrank (or emptied) must not leave stale higher-index chunks
+        # behind — see GitHub issue #1.
+        self.remove_file(rel)
         if not chunks:
             return 0
         self._collection.upsert(
@@ -53,10 +57,22 @@ class CodeIndex:
         )
         return len(chunks)
 
+    def remove_file(self, rel: str) -> None:
+        """Drop every indexed chunk belonging to one repo-relative path."""
+        self._collection.delete(where={"file": rel})
+
     def index_files(self, repo_path: str | Path, files: list[str]) -> int:
         """Re-index specific files (called by the memory writer after a commit)."""
         repo = Path(repo_path)
-        return sum(self.index_file(repo / f, repo) for f in files if (repo / f).exists())
+        count = 0
+        for f in files:
+            if (repo / f).exists():
+                count += self.index_file(repo / f, repo)
+            else:
+                # Deleted file: drop its chunks, or query() keeps returning
+                # code that is no longer in the tree.
+                self.remove_file(f)
+        return count
 
     def query(self, text: str, k: int = 8) -> list[dict]:
         result = self._collection.query(query_texts=[text], n_results=k)
